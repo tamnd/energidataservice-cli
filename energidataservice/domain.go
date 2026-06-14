@@ -2,30 +2,26 @@ package energidataservice
 
 import (
 	"context"
-	"net/url"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes energidataservice as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes Energidataservice as a kit Domain: a driver that a
+// multi-domain host (ant) enables with a single blank import,
 //
 //	import _ "github.com/tamnd/energidataservice-cli/energidataservice"
 //
 // exactly as a database/sql program enables a driver with `import _
 // "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// energidataservice:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone energidataservice binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// energidataservice:// URIs by routing to the operations Register installs. The
+// same Domain also builds the standalone energidataservice binary (see cli.NewApp),
+// so the binary and a host share one source of truth.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the energidataservice driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the energidataservice driver. It carries no state; the per-run client
+// is built by the factory Register hands kit.
 type Domain struct{}
 
 // Info describes the scheme, the hostnames a pasted link is matched against, and
@@ -36,138 +32,159 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "energidataservice",
-			Short:  "A command line for energidataservice.",
-			Long: `A command line for energidataservice.
+			Short:  "A command line for Danish electricity grid data.",
+			Long: `A command line for Danish electricity grid data.
 
-energidataservice reads public energidataservice data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+energidataservice reads live CO2 emissions, electricity production, and spot
+prices from api.energidataservice.dk, shapes them into clean records, and
+prints output that pipes into the rest of your tools. No API key required.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/energidataservice-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `energidataservice page` and
-	// `ant get energidataservice://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "co2",
+		Group:   "read",
+		Summary: "Latest CO2 emission intensity by price area (g/kWh)",
+		URIType: "co2",
+	}, getCO2)
 
-	// List op: members of a page, the home of `energidataservice links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// energidataservice://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "production",
+		Group:   "read",
+		Summary: "Latest 5-minute electricity production by source (MW)",
+		URIType: "production",
+	}, getProduction)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "prices",
+		Group:   "read",
+		Summary: "Latest electricity spot prices (EUR/MWh)",
+		URIType: "prices",
+	}, getPrices)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
-	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
-	}
+	dcfg := DefaultConfig()
 	if cfg.Rate > 0 {
-		c.Rate = cfg.Rate
+		dcfg.Rate = cfg.Rate
 	}
 	if cfg.Retries > 0 {
-		c.Retries = cfg.Retries
+		dcfg.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		dcfg.Timeout = cfg.Timeout
+	}
+	c := NewClientWithConfig(dcfg)
+	if cfg.UserAgent != "" {
+		c.userAgent = cfg.UserAgent
 	}
 	return c, nil
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type co2Input struct {
+	Area   string  `kit:"flag" help:"price area filter: DK1, DK2 (default: all)"`
+	Limit  int     `kit:"flag,inherit" help:"max records"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type productionInput struct {
+	Area   string  `kit:"flag" help:"price area filter: DK1, DK2 (default: all)"`
+	Limit  int     `kit:"flag,inherit" help:"max records"`
+	Client *Client `kit:"inject"`
+}
+
+type pricesInput struct {
+	Area   string  `kit:"flag" help:"price area: DK1, DK2 (default: all)"`
+	Start  string  `kit:"flag" help:"start datetime (2024-01-01)"`
+	End    string  `kit:"flag" help:"end datetime (2024-01-31)"`
+	Limit  int     `kit:"flag,inherit" help:"max records"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func getCO2(ctx context.Context, in co2Input, emit func(*CO2Record) error) error {
+	records, err := in.Client.GetCO2(ctx, in.Area, in.Limit)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, r := range records {
+		if err := emit(r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
+func getProduction(ctx context.Context, in productionInput, emit func(*PowerRecord) error) error {
+	records, err := in.Client.GetProduction(ctx, in.Area, in.Limit)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if err := emit(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-// Classify turns any accepted input — a bare path or a full energidataservice.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+func getPrices(ctx context.Context, in pricesInput, emit func(*PriceRecord) error) error {
+	records, err := in.Client.GetPrices(ctx, in.Area, in.Start, in.End, in.Limit)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if err := emit(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Resolver ---
+
+// Classify turns any accepted input into the canonical (type, id).
+// It recognizes price areas (DK1/DK2), known dataset names, and date strings.
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized energidataservice reference: %q", input)
+	if input == "" {
+		return "", "", errs.Usage("energidataservice: empty input")
 	}
-	return "page", id, nil
+	upper := strings.ToUpper(input)
+	switch upper {
+	case "DK1", "DK2":
+		return "area", input, nil
+	}
+	switch upper {
+	case "CO2EMIS", "ELECTRICITYPRODEX5MINREALTIME", "ELSPOTPRICES", "CO2EMISPROG":
+		return "dataset", input, nil
+	}
+	// Date-like: YYYY-MM-DD
+	if len(input) == 10 && input[4] == '-' && input[7] == '-' {
+		return "date", input, nil
+	}
+	return "", "", errs.Usage("energidataservice: unrecognized reference %q", input)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+// Locate returns the live URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("energidataservice has no resource type %q", uriType)
+	switch uriType {
+	case "area":
+		return "https://www.energidataservice.dk/tso-electricity/CO2Emis", nil
+	case "dataset":
+		return "https://api.energidataservice.dk/dataset/" + id, nil
+	case "date":
+		return "https://api.energidataservice.dk/dataset/Elspotprices?start=" + id, nil
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
+	return "", errs.Usage("energidataservice has no resource type %q", uriType)
 }
