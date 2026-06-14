@@ -1,90 +1,123 @@
 // Package energidataservice is the library behind the energidataservice command line:
-// the HTTP client, request shaping, and the typed data models for energidataservice.
+// the HTTP client, request shaping, and the typed data models for the Danish
+// electricity grid data from Energidataservice.dk. No API key required.
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// transient failures (429 and 5xx) that any public API throws under load.
 package energidataservice
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
+	"net/url"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to energidataservice. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "energidataservice/dev (+https://github.com/tamnd/energidataservice-cli)"
+// DefaultUserAgent identifies the client to Energidataservice.
+const DefaultUserAgent = "energidataservice-cli/dev (+https://github.com/tamnd/energidataservice-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at energidataservice.com; change it once you
-// know the real endpoints you want to read.
-const Host = "energidataservice.com"
+// Host is the API host this client talks to.
+const Host = "api.energidataservice.dk"
 
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+// BaseURL is the dataset endpoint root.
+const BaseURL = "https://api.energidataservice.dk/dataset"
 
-// Client talks to energidataservice over HTTP.
-type Client struct {
-	HTTP      *http.Client
-	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
+// Config holds runtime configuration for the client.
+type Config struct {
+	BaseURL string
 	Rate    time.Duration
 	Retries int
-
-	last time.Time
+	Timeout time.Duration
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+// DefaultConfig returns sensible defaults for Energidataservice.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL: BaseURL,
+		Rate:    300 * time.Millisecond,
+		Retries: 3,
+		Timeout: 20 * time.Second,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to Energidataservice over HTTP.
+type Client struct {
+	http      *http.Client
+	userAgent string
+	baseURL   string
+	rate      time.Duration
+	retries   int
+	last      time.Time
+}
+
+// NewClient returns a Client using DefaultConfig.
+func NewClient() *Client {
+	return NewClientWithConfig(DefaultConfig())
+}
+
+// NewClientWithConfig returns a Client configured with cfg.
+func NewClientWithConfig(cfg Config) *Client {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	retries := cfg.Retries
+	if retries <= 0 {
+		retries = 3
+	}
+	baseURL := cfg.BaseURL
+	if baseURL == "" {
+		baseURL = BaseURL
+	}
+	return &Client{
+		http:      &http.Client{Timeout: timeout},
+		userAgent: DefaultUserAgent,
+		baseURL:   baseURL,
+		rate:      cfg.Rate,
+		retries:   retries,
+	}
+}
+
+// get fetches url and unmarshals JSON into dst.
+func (c *Client) get(ctx context.Context, rawURL string, dst any) error {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return ctx.Err()
 			case <-time.After(backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, rawURL)
 		if err == nil {
-			return body, nil
+			if jerr := json.Unmarshal(body, dst); jerr != nil {
+				return fmt.Errorf("decode %s: %w", rawURL, jerr)
+			}
+			return nil
 		}
 		lastErr = err
 		if !retry {
-			return nil, err
+			return fmt.Errorf("get %s: %w", rawURL, lastErr)
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return fmt.Errorf("get %s: %w", rawURL, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) (body []byte, retry bool, err error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
@@ -106,10 +139,10 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 
 // pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	if c.rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
@@ -123,78 +156,181 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on energidataservice.com. It is a stand-in for the typed records you
-// will model from the real energidataservice endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `energidataservice cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- wire types (match the raw Energidataservice JSON) ---
+
+type wireResponse struct {
+	Records []json.RawMessage `json:"records"`
+	Total   int               `json:"total"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+type wireCO2 struct {
+	Minutes5UTC string  `json:"Minutes5UTC"`
+	CO2Emission float64 `json:"CO2Emission"`
+	PriceArea   string  `json:"PriceArea"`
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
+type wireProd struct {
+	Minutes5UTC       string  `json:"Minutes5UTC"`
+	PriceArea         string  `json:"PriceArea"`
+	SolarPower        float64 `json:"SolarPower"`
+	OffshoreWindPower float64 `json:"OffshoreWindPower"`
+	OnshoreWindPower  float64 `json:"OnshoreWindPower"`
+	CentralPower      float64 `json:"CentralPower"`
+	LocalPower        float64 `json:"LocalPower"`
+}
+
+type wirePrice struct {
+	HourUTC      string  `json:"HourUTC"`
+	PriceArea    string  `json:"PriceArea"`
+	SpotPriceDKK float64 `json:"SpotPriceDKK"`
+	SpotPriceEUR float64 `json:"SpotPriceEUR"`
+}
+
+// --- output types ---
+
+// CO2Record is one 5-minute CO2 emission intensity reading.
+type CO2Record struct {
+	Time string  `json:"time" kit:"id"`
+	Area string  `json:"area"`
+	CO2  float64 `json:"co2_g_per_kwh"`
+}
+
+// PowerRecord is one 5-minute electricity production snapshot.
+type PowerRecord struct {
+	Time    string  `json:"time" kit:"id"`
+	Area    string  `json:"area"`
+	Solar   float64 `json:"solar_mw"`
+	WindOff float64 `json:"wind_offshore_mw"`
+	WindOn  float64 `json:"wind_onshore_mw"`
+	Central float64 `json:"central_mw"`
+	Local   float64 `json:"local_mw"`
+	Total   float64 `json:"total_production_mw"`
+}
+
+// PriceRecord is one hourly spot price.
+type PriceRecord struct {
+	Time     string  `json:"time" kit:"id"`
+	Area     string  `json:"area"`
+	Currency string  `json:"currency"`
+	Price    float64 `json:"price_per_mwh"`
+}
+
+// --- client methods ---
+
+// GetCO2 returns the latest CO2 emission intensity records. If area is non-empty,
+// only records for that price area (DK1 or DK2) are returned.
+func (c *Client) GetCO2(ctx context.Context, area string, limit int) ([]*CO2Record, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	params := url.Values{}
+	params.Set("limit", fmt.Sprintf("%d", limit))
+	params.Set("sort", "Minutes5UTC desc")
+	if area != "" {
+		filter, _ := json.Marshal(map[string][]string{"PriceArea": {area}})
+		params.Set("filter", string(filter))
+	}
+	rawURL := c.baseURL + "/CO2Emis?" + params.Encode()
+
+	var resp wireResponse
+	if err := c.get(ctx, rawURL, &resp); err != nil {
 		return nil, err
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
+
+	out := make([]*CO2Record, 0, len(resp.Records))
+	for _, raw := range resp.Records {
+		var w wireCO2
+		if err := json.Unmarshal(raw, &w); err != nil {
+			return nil, fmt.Errorf("decode CO2 record: %w", err)
 		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+		out = append(out, &CO2Record{
+			Time: w.Minutes5UTC,
+			Area: w.PriceArea,
+			CO2:  w.CO2Emission,
+		})
 	}
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// GetProduction returns the latest 5-minute electricity production records.
+// If area is non-empty, only records for that price area are returned.
+func (c *Client) GetProduction(ctx context.Context, area string, limit int) ([]*PowerRecord, error) {
+	if limit <= 0 {
+		limit = 5
 	}
-	return out
+	params := url.Values{}
+	params.Set("limit", fmt.Sprintf("%d", limit))
+	params.Set("sort", "Minutes5UTC desc")
+	if area != "" {
+		filter, _ := json.Marshal(map[string][]string{"PriceArea": {area}})
+		params.Set("filter", string(filter))
+	}
+	rawURL := c.baseURL + "/ElectricityProdex5MinRealtime?" + params.Encode()
+
+	var resp wireResponse
+	if err := c.get(ctx, rawURL, &resp); err != nil {
+		return nil, err
+	}
+
+	out := make([]*PowerRecord, 0, len(resp.Records))
+	for _, raw := range resp.Records {
+		var w wireProd
+		if err := json.Unmarshal(raw, &w); err != nil {
+			return nil, fmt.Errorf("decode production record: %w", err)
+		}
+		total := w.SolarPower + w.OffshoreWindPower + w.OnshoreWindPower + w.CentralPower + w.LocalPower
+		out = append(out, &PowerRecord{
+			Time:    w.Minutes5UTC,
+			Area:    w.PriceArea,
+			Solar:   w.SolarPower,
+			WindOff: w.OffshoreWindPower,
+			WindOn:  w.OnshoreWindPower,
+			Central: w.CentralPower,
+			Local:   w.LocalPower,
+			Total:   total,
+		})
+	}
+	return out, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// GetPrices returns the latest electricity spot prices.
+// area filters by price area; start and end are ISO datetime strings (optional).
+func (c *Client) GetPrices(ctx context.Context, area, start, end string, limit int) ([]*PriceRecord, error) {
+	if limit <= 0 {
+		limit = 5
 	}
-	return s
+	params := url.Values{}
+	params.Set("limit", fmt.Sprintf("%d", limit))
+	params.Set("sort", "HourUTC desc")
+	if area != "" {
+		filter, _ := json.Marshal(map[string][]string{"PriceArea": {area}})
+		params.Set("filter", string(filter))
+	}
+	if start != "" {
+		params.Set("start", start)
+	}
+	if end != "" {
+		params.Set("end", end)
+	}
+	rawURL := c.baseURL + "/Elspotprices?" + params.Encode()
+
+	var resp wireResponse
+	if err := c.get(ctx, rawURL, &resp); err != nil {
+		return nil, err
+	}
+
+	out := make([]*PriceRecord, 0, len(resp.Records))
+	for _, raw := range resp.Records {
+		var w wirePrice
+		if err := json.Unmarshal(raw, &w); err != nil {
+			return nil, fmt.Errorf("decode price record: %w", err)
+		}
+		out = append(out, &PriceRecord{
+			Time:     w.HourUTC,
+			Area:     w.PriceArea,
+			Currency: "EUR",
+			Price:    w.SpotPriceEUR,
+		})
+	}
+	return out, nil
 }
